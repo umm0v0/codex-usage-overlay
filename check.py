@@ -1,0 +1,16 @@
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+ b=p.chromium.launch(channel='msedge')
+ page=b.new_page()
+ page.set_default_timeout(7000)
+ page.on('pageerror',lambda e: print(e))
+ page.goto('http://127.0.0.1:18763/')
+ page.wait_for_selector('.stats')
+ print(page.locator('.stats').first.text_content())
+ page.locator('.stats').first.click()
+ print(page.locator('dialog tr').count())
+ page.locator('dialog .wall button').last.click()
+ print(page.locator('main strong').last.text_content())
+ page.locator('td button').first.click()
+ print(page.locator('select').input_value())
+ b.close()

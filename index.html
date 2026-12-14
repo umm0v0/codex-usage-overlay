@@ -1,0 +1,104 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Codex · 用量手记</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#20252f;font:14px/1.65 "Microsoft YaHei",sans-serif}main,header{max-width:1080px;margin:auto;padding:20px 24px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{border-bottom:1px solid #ddd}strong{font-size:19px}small,.muted{color:#687181}button,select{font:inherit;color:inherit;border:0;border-radius:9px;background:white;padding:7px 13px;cursor:pointer;max-width:100%}button:hover,button.active{background:#193e37;color:white}nav{justify-content:start;gap:4px}h2{margin:12px 0}article,section,dialog{background:white;border:1px solid #e3e6ec;border-radius:16px;padding:20px;margin:14px 0}section{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}b{font:600 23px/1.6 Consolas,monospace;display:block}i{color:#008464;font-style:normal}.meter{height:6px;background:#edf1f3;border-radius:8px;overflow:hidden}.meter div{height:100%;background:#17a580}.q,.a{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto;margin:12px 0}.q{font-weight:bold}.a{color:#475062}.stats{background:#eef7f4;color:#12624e;text-align:left;width:100%;padding:12px}.stats span{float:right}dialog{width:min(840px,96vw);margin:auto;max-height:90vh;color:inherit}dialog::backdrop{background:#11182766}.wall{display:grid;grid-template-rows:repeat(7,12px);grid-auto-flow:column;grid-auto-columns:12px;gap:4px;width:max-content;padding:8px 0}.wall button,.brick{padding:0;border-radius:3px;background:var(--c);display:inline-block;width:12px;height:12px}.wall button:hover{outline:2px solid #122}.scroll{overflow:auto}table{width:100%;white-space:nowrap;text-align:right;font:14px/2.4 Consolas,monospace}td,th{padding:0 8px;border-bottom:1px solid #eee}td:first-child,th:first-child{text-align:left}#live{font-size:12px;color:#008464}select{max-width:min(100%,530px)}@media(max-width:760px){section{grid-template-columns:repeat(2,1fr)}main,header{padding:12px}article,section,dialog{padding:14px}b{font-size:19px}}
+@media(max-width:660px){
+ body{font-size:13px}header,main{padding:9px 12px}header strong{display:none}
+ header{position:sticky;top:0;background:#f5f6f8;z-index:2}
+ .row{gap:5px}h2{font-size:16px;margin:0}strong{font-size:15px}
+ section,article{padding:10px;margin:9px 0;border-radius:12px}
+ section{gap:6px}b{font-size:17px}p{margin:5px 0}
+ select{width:100%}button,select{padding:5px 8px}
+ .a,.q{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:6px 0}
+ dialog .a,dialog .q{display:block;overflow:auto}
+ .stats{padding:8px;font-size:12px}.muted{font-size:11px}
+ }
+@media(prefers-color-scheme:dark){
+ body,header{background:#191a1c;color:#eee}
+ article,section,button,select,dialog{background:#242628;color:#eee;border-color:#393c40}
+ .a,small,.muted{color:#adb6be}i,#live{color:#69dcb4}
+ .stats{background:#173e36;color:#a1efd5}.meter{background:#414545}
+ }
+</style>
+<header><strong>◩　Codex 用量手记</strong><nav><button onclick="tab(0)">当前会话</button><button onclick="tab(1)">历史用量</button></nav><span id="live">正在读取本地日志…</span></header>
+<main></main><dialog></dialog>
+<script>
+const $=s=>document.querySelector(s), esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'), n=x=>x.toLocaleString('en-US'), sum=(a,k=5)=>a.reduce((v,c)=>v+c[k],0), date=t=>new Date((t+28800)*1000).toISOString().slice(0,10), clock=t=>new Date((t+28800)*1000).toISOString().slice(11,19), cells=a=>'<section>'+a.map(([k,v])=>'<div><small>'+k+'</small><b>'+v+'</b></div>').join('')+'</section>', colors=['#e9edef','#b9e8d3','#70d2a9','#24a97b','#096449']
+let data,session,selected='',historyMode=0,day='',last=''
+function tab(i){historyMode=i;day='';render()}
+selected=location.hash.slice(1)
+function choose(id){selected=id;history.replaceState(null,'',location.pathname+(id?'#'+encodeURIComponent(id):''));tab(0)}
+function duration(t){return t.duration!=null?t.duration/1000:Math.max(0,(t.end||data.now)-t.start)}
+function speed(t){return duration(t)&&t.calls.length?(sum(t.calls,3)/duration(t)).toFixed(1)+' tok/s':'—'}
+function delta(t,i){
+ let before,after,first
+ for(const l of data.limits){
+ if(l[0]<t.start)before=l
+ else if(l[0]<=(t.end||data.now)){first??=l;after=l}
+ else break
+ }
+ const partial=!before||t.start-before[0]>300||before[i]?.resets_at!==after?.[i]?.resets_at
+ if(partial)before=first
+ if(partial&&first===after)return '—'
+ const a=before?.[i],b=after?.[i]
+ if(!a||!b||!a.resets_at||a.resets_at!==b.resets_at||b.used_percent<a.used_percent )return '—'
+ return (partial?'轮内 +':'+')+(b.used_percent-a.used_percent).toFixed(1)+' pp'
+}
+function quota(t){return '5h '+delta(t,1)+'　周 '+delta(t,2)}
+function heat(){
+ const today=date(data.now),end=Date.parse(today)/1000, start=end-((new Date(today).getUTCDay()+6)%7+52*7)*86400
+ let html='',max=Math.max(1,...Object.values(data.days))
+ for(let t=start;t<=end;t+=86400){
+ let d=date(t),v=data.days[d]||0
+ html+='<button style="--c:'+colors[v?Math.ceil(4*Math.sqrt(v/max)):0]+'" title="'+d+' · '+n(v)+' tokens" onclick="pick(\''+d+'\')"></button>'
+ }
+ return '<div class="row"><strong>每日用量</strong><small>少 '+colors.map(c=>'<span class="brick" style="--c:'+c+'"></span>').join(' ')+' 多　·　点击日期查看</small></div><div class="scroll"><div class="wall">'+html+'</div></div><small>'+date(start)+' 至 '+today+'　·　全部本地会话，空白表示无记录</small>'
+}
+function pick(d){$('dialog').close();day=d;historyMode=1;render()}
+function table(head,rows){return '<div class="scroll"><table><tr>'+head.split(' ').map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</table></div>'}
+function detail(i){
+ const t=session.turns[i],c=t.calls
+ $('dialog').innerHTML='<div class="row"><strong>第 '+(i+1)+' 轮 · '+esc(t.model)+'</strong><button onclick="this.closest(\'dialog\').close()">关闭 ×</button></div>'+cells([['总 Token',n(sum(c))],['非缓存输入',n(sum(c,1)-sum(c,2))],['缓存输入',n(sum(c,2))],['输出（含推理）',n(sum(c,3))],['其中推理',n(sum(c,4))],['首 Token',t.first==null?'—':t.first+' ms'],['整轮用时',duration(t).toFixed(1)+' s'],['平均输出',speed(t)]])+'<p>账户额度变化　'+quota(t)+'</p>'+table('调用时间 模型 输入 缓存 输出 推理 合计',c.map(a=>[clock(a[0]),esc(a[6]),...a.slice(1,6).map(n)]))+'<p></p>'+heat()+'<details><summary>完整问答</summary><div class="q">'+esc(t.q)+'</div><div class="a" style="max-height:none">'+esc(t.a)+'</div></details>'
+ $('dialog').showModal();scrollWall('dialog')
+}
+function scrollWall(root){let w=$(root+' .wall')?.parentElement;if(w)w.scrollLeft=w.scrollWidth}
+function render(){
+ if(!data?.sessions.length)return
+ document.querySelectorAll('nav button').forEach((b,i)=>b.classList.toggle('active',i===historyMode))
+ session=data.sessions.find(s=>s.id===selected)||data.sessions[0]
+ let html=''
+ if(historyMode){
+ const total=k=>Object.entries(data.days).reduce((v,[d,x])=>v+(d>=date(data.now-86400*(k-1))?x:0),0)
+ html='<h2>历史用量</h2>'+cells([['今日',n(total(1))],['近 7 天',n(total(7))],['近 30 天',n(total(30))],['全部记录',n(total(100000))]])+'<article>'+heat()+'</article>'
+ let rows=data.sessions.map((s,i)=>[i,s,s.turns.flatMap(t=>t.calls).filter(a=>!day||date(a[0])===day)]).filter(r=>r[2].length).sort((a,b)=>sum(b[2])-sum(a[2]))
+ html+='<article><div class="row"><strong>'+(day||'全部日期')+' · '+n(rows.reduce((v,r)=>v+sum(r[2]),0))+' tokens</strong><button onclick="tab(1)">清除日期</button></div>'+table('项目与会话 输入 缓存命中率 输出 合计',rows.map(([i,s,c])=>['<button onclick="choose(data.sessions['+i+'].id)">'+esc(s.project)+' · '+esc(s.turns[0].q.slice(0,18)||s.id.slice(-8))+'</button>',n(sum(c,1)),(100*sum(c,2)/(sum(c,1)||1)).toFixed(1)+'%',n(sum(c,3)),n(sum(c))]))+'</article>'
+ }else{
+ const ts=session.turns,c=ts.flatMap(t=>t.calls),l=data.limits.at(-1)
+ html='<div class="row"><h2>'+esc(session.project)+'</h2><select onchange="choose(this.value)"><option value="">自动跟随最新主会话</option>'+data.sessions.map(s=>'<option value="'+esc(s.id)+'" '+(s.id===selected?'selected':'')+'>'+date(s.turns[0].start)+' · '+esc(s.project)+' / '+esc(s.turns[0].q.slice(0,32)||s.id.slice(-8))+'</option>').join('')+'</select></div>'+cells([['会话 Token',n(sum(c))],['输入',n(sum(c,1))],['缓存命中率',(100*sum(c,2)/(sum(c,1)||1)).toFixed(1)+'%'],['输出',n(sum(c,3))]])
+ if(l)html+='<article>账户额度已用　<small>快照 '+date(l[0])+' '+clock(l[0])+'</small>'+l.slice(1).map(x=>x?'<p>'+x.window_minutes/60+' 小时窗口　'+x.used_percent+'%　<small>'+ (x.resets_at?date(x.resets_at)+' '+clock(x.resets_at)+' 重置':'')+'</small></p><div class="meter"><div style="width:'+Number(x.used_percent)+'%"></div></div>':'').join('')+'</article>'
+ html+='<strong>问答明细 · '+ts.length+' 轮</strong><p class="muted">额度为账户快照变化（pp 为百分点），可能含并行任务。轮内表示缺少近期基线，仅比较本轮首末快照。跨重置或数据不足显示 —。速度含工具等待，进行中仅统计已记录调用。</p>'
+ html+=ts.map((t,i)=>'<article><small>#'+(i+1)+'　'+date(t.start)+' '+clock(t.start)+'　'+esc(t.model)+'　<i>'+t.status+'</i></small><div class="q">'+esc(t.q||'未记录问题')+'</div><div class="a">'+esc(t.a||(t.end?'无最终文本':'等待最终回复…'))+'</div><button class="stats" onclick="detail('+i+')"><span>查看详情 ↗</span>'+(t.approx?'约 ':'')+n(sum(t.calls))+' tokens　 ·　'+quota(t)+'　 ·　'+speed(t)+'　 ·　首 Token '+(t.first==null?'—':t.first+' ms')+'</button></article>').reverse().join('')
+ }
+ $('main').innerHTML=html;scrollWall('main')
+ if(!historyMode){
+   const pin=document.createElement('button')
+   pin.textContent=selected===session.id?'已固定 · 恢复跟随':'固定此会话'
+   pin.onclick=()=>choose(selected===session.id?'':session.id)
+   $('select').before(pin)
+ }
+}
+async function refresh(){
+ try{
+ if(!$('dialog').open&&document.activeElement.tagName!=='SELECT'&&!window.getSelection().toString()){
+ const r=await fetch('/data',{headers:{'X-Version':window.version||''}})
+ if(r.status===204){$('#live').textContent='● 已同步 · 无变化';return}
+ const raw=await r.text()
+ if(!r.ok)throw Error()
+ const obj=JSON.parse(raw),key=raw.slice(0,raw.lastIndexOf('"now"'))
+ if(key!==last){data=obj;render();last=key;window.version=r.headers.get("X-Version")}
+ $('#live').textContent=obj.sessions.length?'● 本地同步　'+clock(obj.now):'暂无本地会话'
+ }
+ }catch(e){$('#live').textContent='同步失败，正在重试';console.error(e)}
+ setTimeout(refresh,4000)
+}
+refresh()
+</script></html>

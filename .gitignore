@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.err
+*.log
+*.jsonl
+*.lnk
+.env
+.env.*
+.venv/
+.codex/
+.vscode/
+.idea/
+/bar.png
+/before.png
+/toolbar.png
