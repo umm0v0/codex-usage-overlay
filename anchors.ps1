@@ -4,6 +4,7 @@ $a=[Windows.Automation.AutomationElement]
 $cache=[Windows.Automation.CacheRequest]::new()
 foreach($prop in @($a::NameProperty,$a::BoundingRectangleProperty,$a::ControlTypeProperty,$a::ClassNameProperty)){$cache.Add($prop)}
 $cond=[Windows.Automation.OrCondition]::new(
+ [Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[Windows.Automation.ControlType]::Document),
  [Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[Windows.Automation.ControlType]::Text),
  [Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[Windows.Automation.ControlType]::Button),
  [Windows.Automation.PropertyCondition]::new($a::ControlTypeProperty,[Windows.Automation.ControlType]::Edit))
@@ -15,10 +16,11 @@ if($env:USAGE_HWND){
  if(!$win){exit}
  $h=$win.MainWindowHandle
 }
-$root=$a::FromHandle($h)
 while((!$ownerProcess -or !$ownerProcess.HasExited) -and (!$win -or !$win.HasExited)){
  try{
+ $root=$a::FromHandle($h)
  $result=[Collections.Generic.List[object]]::new()
+ $gotDocument=$false
  $watch=[Collections.Generic.List[object]]::new()
  $context=$cache.Activate()
  try{$nodes=$root.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)}finally{$context.Dispose()}
@@ -27,6 +29,10 @@ while((!$ownerProcess -or !$ownerProcess.HasExited) -and (!$win -or !$win.HasExi
   $b=$v.BoundingRectangle
   if($b.IsEmpty){continue}
   $name=$v.Name
+  if($v.ControlType -eq [Windows.Automation.ControlType]::Document){
+   if(!$gotDocument -and $name){$result.Add(@('@title',$name));$gotDocument=$true}
+   continue
+  }
   if($v.ClassName -like 'ProseMirror*'){$name='@input'}
   elseif($v.ControlType -eq [Windows.Automation.ControlType]::Text){
    if(!$name){continue}

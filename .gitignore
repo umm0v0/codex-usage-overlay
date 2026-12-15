@@ -13,3 +13,4 @@ __pycache__/
 /bar.png
 /before.png
 /toolbar.png
+overlay.log.*

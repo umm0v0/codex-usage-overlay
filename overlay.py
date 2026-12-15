@@ -3,10 +3,15 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import json, os, subprocess, threading, time, tkinter as tk
 import sys
+import sqlite3
+import logging
+from logging.handlers import RotatingFileHandler
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 import dashboard
 from wheel import Wheel
+from embedded import Badge
 
 u = ct.windll.user32
 BG, CARD, LIGHT, DIM = '#191919', '#292a2e', '#e4e5e8', '#b8bbc2'
@@ -25,6 +30,11 @@ invalid_before = 0
 wheel = None
 target = int(os.environ.get('USAGE_HWND', '0'))
 exit_code = 0
+health_log=logging.getLogger('overlay')
+last_composer=0
+missing_since=None
+last_reason=None
+retry_after=0
 
 
 def action_row(nodes, index):
@@ -51,8 +61,44 @@ def question(t):
     return t['q'].split('## My request:')[-1].strip()
 
 
+def normalize(text):
+    return ' '.join(text.split())
+
+
+def thread_index():
+    # Local desktop metadata is optional. Never create or migrate Codex's DB.
+    path=dashboard.ROOT/'state_5.sqlite'
+    if not path.is_file():
+        return {}
+    index={}
+    try:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db:
+            for sid,name,title,total in db.execute(
+                    'SELECT id,name,title,tokens_used FROM threads WHERE archived=0'):
+                key=normalize(name or title or '')
+                if key:
+                    index.setdefault(key,[]).append((sid,total))
+    except sqlite3.Error:
+        return {}
+    return index
+
+
 def match(nodes, sessions):
-    # A user heading and the first text fragment after it identify a turn.
+    title=next((normalize(r[1]) for r in nodes if r[0]=='@title'),'')
+    indexed=data.get('thread_index',{}).get(title,[])
+    identified=None
+    if indexed:
+        ids={sid for sid,_ in indexed}
+        sessions=[s for s in sessions if s['id'] in ids]
+        if len(indexed)==1:
+            sid,total=indexed[0]
+            if not sessions:
+                return dict(id=sid,turns=[],indexed_tokens=total),[]
+            identified=sessions[0]
+        elif len(sessions)!=len(ids):
+            return None,[]
+
+    # Only attach a per-turn badge when the visible message identifies a turn.
     groups = []
     waiting = False
     for idx,row in enumerate(nodes):
@@ -63,7 +109,7 @@ def match(nodes, sessions):
         elif name.startswith(':ChatGPT 说'):
             waiting = False
         elif waiting and name.startswith(':') and len(name)>1:
-            groups[-1][0] = name[1:].strip()
+            groups[-1][0] = normalize(name[1:])
             waiting = False
         elif name == '更多操作' and groups and action_row(nodes,idx):
             groups[-1][1] = row
@@ -73,15 +119,23 @@ def match(nodes, sessions):
             continue
         ts = s['turns']
         for j,t in enumerate(ts):
-            if not groups or not groups[-1][0] or not question(t).startswith(groups[-1][0]):
+            if not groups or not groups[-1][0] or not normalize(question(t)).startswith(groups[-1][0]):
                 continue
             pairs = list(zip(reversed(groups),reversed(ts[:j+1])))
-            valid = [(g[1],x) for g,x in pairs if g[0] and question(x).startswith(g[0])]
+            valid = [(g[1],x) for g,x in pairs if g[0] and normalize(question(x)).startswith(g[0])]
             candidates.append((len(valid),s,valid))
     candidates.sort(key=lambda x:-x[0])
     if not candidates or len(candidates)>1 and candidates[0][0]==candidates[1][0]:
-        return None,[]
+        return identified,[]
     return candidates[0][1:]
+
+
+def display_session(nodes,sessions):
+    s,pairs=match(nodes,sessions)
+    if s is None and any(r[0].strip()==':你说：' for r in nodes):
+        title=next((r[1] for r in nodes if r[0]=='@title'),'')
+        s=dict(id='unmatched:'+title,unmatched=True,turns=[])
+    return s,pairs
 
 
 def quota(turns, idx):
@@ -121,23 +175,72 @@ def metrics(ts):
     return inp,cache,out,reason,total,speed,len(calls)
 
 
-def reader():
-    global frame, stamp
-    for line in proc.stdout:
+def has_composer(nodes):
+    names={row[0] for row in nodes if isinstance(row,list) and len(row)==5}
+    return {'@input','添加文件等内容'} <= names
+
+
+def reader(worker):
+    global frame, stamp, last_composer
+    for line in worker.stdout:
         if line.strip()=='moving':
-            motion.set()
+            if worker is proc:
+                motion.set()
             continue
-        frame = json.loads(line)
+        try:
+            value=json.loads(line)
+        except ValueError:
+            continue
+        if worker is not proc:
+            return
+        if not isinstance(value,list) or len(value)!=2 or not isinstance(value[1],list):
+            continue
+        frame=value
         stamp = time.monotonic()
+        if has_composer(value[1]):
+            last_composer=stamp
+
+
+def reader_stalled(now,started,last,usable=None):
+    # Allow PowerShell extra time for the first accessibility snapshot.
+    if last<started:
+        return now-started>8
+    return now-last>3 or (usable is not None and now-max(started,usable)>5)
+
+
+def start_reader():
+    global proc,reader_started,frame,stamp,last_positions
+    frame,stamp,last_positions=[],0,None
+    reader_started=time.monotonic()
+    shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    proc=subprocess.Popen([str(shell),'-NoProfile','-File',str(folder/'anchors.ps1')],
+                          env={**os.environ,'USAGE_PARENT':str(os.getpid())},
+                          stdout=subprocess.PIPE,encoding='utf8',errors='replace',
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    threading.Thread(target=reader,args=(proc,),daemon=True).start()
+
+
+def ensure_reader():
+    global retry_after
+    if target and u.GetForegroundWindow()!=target:
+        return
+    now=time.monotonic()
+    if proc.poll() is None:
+        stale=reader_stalled(now,reader_started,stamp)
+        if not stale and (now<retry_after or not reader_stalled(now,reader_started,stamp,last_composer)):
+            return
+        health_log.info('restart reader pid=%s cause=%s',proc.pid,'timeout' if stale else 'missing-composer')
+        retry_after=now+30
+        proc.terminate()
+    elif time.monotonic()-reader_started<3:
+        return
+    start_reader()
 
 
 def refresh():
     global data
     while True:
-        if target and u.GetForegroundWindow()!=target:
-            time.sleep(.5)
-            continue
-        data = dashboard.snapshot()
+        data = dict(dashboard.snapshot(),thread_index=thread_index())
         time.sleep(4)
 
 
@@ -295,6 +398,16 @@ def show(mode):
             name=' '.join(question(turns[0]).split())[:11] or sess['project'][:10]
             row(name,f'{compact(metrics(turns)[4])}      {quota(turns,1)} / {quota(turns,2)}')
         button('‹  返回近期用量',lambda:show('heat'))
+    elif s.get('unmatched'):
+        row('无法唯一识别当前会话','')
+        row('请给同名会话设置不同的标题，或等待日志更新。','')
+        button('查看近期用量  →',lambda:show('heat'))
+    elif not ts:
+        total=s.get('indexed_tokens')
+        row('会话累计（本地索引）',f'{total:,} tok' if total else '暂无数据',True)
+        row('本地没有可用的逐轮明细','')
+        row('无法计算缓存、速度和本轮额度变化','')
+        button('查看近期用量  →',lambda:show('heat'))
     else:
         inp,cache,out,reason,total,speed,calls=metrics(ts)
         row(f'{len(ts)} 轮 · {calls} 次调用',f'{total:,} tok',True)
@@ -375,6 +488,12 @@ def pause_overlay():
 
 
 def badge(i,x,y,text,payload,bg,width,height=24):
+    if i==len(badges) and target:
+        try:
+            badges.append(Badge(target,root,schedule_hover,enter,pause_overlay))
+            health_log.info('native child attached')
+        except OSError as exc:
+            health_log.warning('child unavailable, use floating label: %s',exc)
     if i==len(badges):
         w=window(bg)
         l=label(w,'',size=14,fill='both',expand=True)
@@ -388,6 +507,9 @@ def badge(i,x,y,text,payload,bg,width,height=24):
     w=badges[i]
     w.payload=payload
     style=(text,bg,height)
+    if isinstance(w,Badge):
+        w.display((int(x),int(y),width,height),style)
+        return
     if getattr(w,'style',None)!=style:
         w.winfo_children()[0].config(text=text,bg=bg,pady=0,
             font=('Microsoft YaHei UI',-min(14,height-5)))
@@ -420,33 +542,44 @@ def settled(pairs,sample=None):
 
 def layout():
     global editor_top
-    if not frame or not data or time.monotonic()-stamp>2:
+    current=frame
+    if not current or not data or time.monotonic()-stamp>2:
         return 0
-    hwnd,nodes=frame
-    if u.GetForegroundWindow()!=hwnd or u.IsIconic(hwnd):
+    hwnd,nodes=current
+    foreground=u.GetForegroundWindow()==hwnd
+    if (not foreground and not target) or u.IsIconic(hwnd):
         return 0
     u.GetClientRect(hwnd,ct.byref(bounds))
     u.MapWindowPoints(hwnd,0,ct.byref(bounds),2)
     edit=next((r for r in nodes if r[0]=='@input'),None)
     plus=next((r for r in nodes if r[0]=='添加文件等内容'),None)
     if not edit or not plus:
+        if (badges and isinstance(badges[0],Badge) and badges[0].payload[1] is None
+                and time.monotonic()-last_composer<1 and badges[0].winfo_ismapped()):
+            return 1
         return 0
     editor_top=int(edit[2]-plus[4]*.5)
-    s,pairs=match(nodes,data['sessions'])
+    s,pairs=display_session(nodes,data['sessions'])
     if not s:
         return 0
     ts=s['turns']
     inp,cache,_,_,total,speed,_=metrics(ts)
-    text=f'◴  {len(ts)} 轮  ·  {speed} tok/s      ◉  {compact(total)} tok  ·  缓存命中 {100*cache/max(inp,1):.1f}%'
+    if ts:
+        text=f'◴  {len(ts)} 轮  ·  {speed} tok/s      ◉  {compact(total)} tok  ·  缓存命中 {100*cache/max(inp,1):.1f}%'
+    elif s.get('unmatched'):
+        text='未识别当前会话  ·  查看近期用量'
+    else:
+        amount=s.get('indexed_tokens')
+        text=(f'会话累计 {compact(amount)} tok' if amount else '会话累计暂不可用')+'  ·  暂无逐轮明细'
     if data['limits']:
         text+=f"      5h 已用 {data['limits'][-1][1]['used_percent']:g}%"
     i=0
     footer=footer_rect(edit,plus,bounds.bottom)
-    if footer:
+    if footer and (foreground or not badges or isinstance(badges[0],Badge)):
         x,y,width,height=footer
         badge(i,x,y,text,(s,None),BG,width,height)
         i+=1
-    if not settled(pairs,stamp) or time.monotonic()-stamp>1.5:
+    if not foreground or not settled(pairs,stamp) or time.monotonic()-stamp>1.5:
         return i
     for pos,t in pairs:
         if pos and bounds.top+115<pos[2]<edit[2]-70 and pos[1]+pos[3]+175<edit[1]+edit[3]:
@@ -470,6 +603,21 @@ def scroll_started():
 
 def watch_motion():
     global last_positions,invalid_before
+    # Chromium may retain mouse capture while the pointer crosses a child.
+    # Detect entry from the same screen rectangle used for the hover delay.
+    pointer=wt.POINT()
+    tracking=target and u.GetForegroundWindow()==target and u.GetCursorPos(ct.byref(pointer))
+    for w in badges:
+        if not isinstance(w,Badge):
+            continue
+        if w.rect:
+            x,y,width,height=w.rect
+            over=tracking and x<=pointer.x<x+width and y<=pointer.y<y+height and w.winfo_ismapped()
+            if over and not w.inside and not w.pending:
+                w.pending='hover'
+            w.inside=bool(over)
+        if w.pending:
+            w.process_input()
     if motion.is_set():
         motion.clear()
         last_positions=None
@@ -483,18 +631,61 @@ def watch_motion():
     root.after(8,watch_motion)
 
 
+def check_visibility():
+    global missing_since,last_reason,retry_after
+    now=time.monotonic()
+    current=frame
+    if target and u.GetForegroundWindow()!=target:
+        reason='background'
+    elif not current or now-stamp>2:
+        reason='no-fresh-snapshot'
+    elif not has_composer(current[1]):
+        reason='missing-composer'
+    elif not data:
+        reason='loading'
+    elif any(w.payload[1] is None and u.IsWindowVisible(w.hwnd) for w in badges):
+        reason='visible'
+    else:
+        reason='footer-hidden'
+    if reason!=last_reason:
+        health_log.info('footer=%s',reason)
+        last_reason=reason
+    if reason=='footer-hidden':
+        missing_since=missing_since or now
+        if now-missing_since>5 and now>=retry_after:
+            health_log.info('refresh hidden footer and reader')
+            retry_after=now+30
+            for w in badges:
+                w.withdraw()
+            proc.terminate()
+            start_reader()
+    else:
+        missing_since=None
+
+
 def tick():
-    global away
-    if proc.poll() is not None or (target and not u.IsWindowVisible(target)):
+    if target and not u.IsWindowVisible(target):
         root.destroy()
         return
+    try:
+        update_overlay()
+        check_visibility()
+    except Exception as exc:
+        health_log.warning('tick error type=%s',type(exc).__name__)
+    root.after(110,tick)
+
+
+def update_overlay():
+    global away
+    ensure_reader()
     if wheel:
         wheel.track(frame[0] if frame and frame[0]==u.GetForegroundWindow() else 0)
     count=layout()
     for w in badges[count:]:
         w.withdraw()
     if anchor:
-        if (anchor not in badges[:count] or anchor.payload[0]['id']!=active[0]
+        if ((target and u.GetForegroundWindow()!=target)
+                or anchor not in badges[:count] or anchor.payload[0]['id']!=active[0]
                 or (anchor.payload[1]['start'] if anchor.payload[1] else None)!=active[1]
                 or panel.rect[1]+PANEL_H>editor_top):
             close(True)
@@ -508,14 +699,22 @@ def tick():
                 away+=1
                 if away>(9 if bridge else 3):
                     close()
-    root.after(110,tick)
 
 
 if __name__=='__main__':
     u.SetProcessDPIAware()
+    if not target:
+        from follow_codex import find_window
+        target=find_window()
+        if target:
+            os.environ['USAGE_HWND']=str(target)
     ct.windll.kernel32.CreateMutexW(None,False,'Local\\CodexUsageOverlay')
     if ct.windll.kernel32.GetLastError()==183:
         raise SystemExit
+    handler=RotatingFileHandler(folder/'overlay.log',maxBytes=65536,backupCount=1)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    health_log.addHandler(handler)
+    health_log.setLevel(logging.INFO)
     root=hidden_root()
     bounds=wt.RECT()
     panel=window(CARD,popup=True)
@@ -526,17 +725,16 @@ if __name__=='__main__':
     away=0
     wheel=Wheel(root,scroll_started)
     # The Codex-bundled pwsh is not on the normal Windows login PATH.
-    shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-    proc=subprocess.Popen([str(shell),'-NoProfile','-File',str(folder/'anchors.ps1')],
-                          env={**os.environ,'USAGE_PARENT':str(os.getpid())},
-                          stdout=subprocess.PIPE,encoding='utf8',creationflags=subprocess.CREATE_NO_WINDOW)
-    threading.Thread(target=reader,daemon=True).start()
+    start_reader()
     threading.Thread(target=refresh,daemon=True).start()
     try:
         watch_motion()
         tick()
         root.mainloop()
     finally:
+        for w in badges:
+            if isinstance(w,Badge):
+                w.destroy()
         wheel.track(0)
         proc.terminate()
     sys.exit(exit_code)

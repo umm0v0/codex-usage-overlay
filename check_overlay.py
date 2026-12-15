@@ -1,6 +1,6 @@
 import overlay as o
 from overlay import *
-o.data=dashboard.snapshot()
+o.data=dict(dashboard.snapshot(),thread_index=thread_index())
 result=subprocess.check_output(['pwsh','-NoProfile','-File','anchors.ps1'],env={**os.environ,'USAGE_ONCE':'1'}).decode()
 hwnd,nodes=json.loads(result)
 print(hwnd,[r for r in nodes if r[0] in ('@input','更多操作','添加文件等内容',':你说：')])
@@ -29,7 +29,7 @@ for y in [882,744,515]:
     rect=footer_rect(['@input',458,y,980,938-y],plus,1020)
     assert rect==(718,1000,460,18)
 assert footer_rect(['@input',458,882,980,56],plus,1008) is None
-turn=s['turns'][-1]
+turn=next(x['turns'][-1] for x in o.data['sessions'] if x['turns'])
 toolbar=[['复制',436,400,37,37],['朗读',513,400,37,37],['更多操作',590,400,37,37]]
 assert action_row(toolbar,2)
 assert not action_row(toolbar[1:],1)
